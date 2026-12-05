@@ -25,6 +25,7 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 var import_express = __toESM(require("express"), 1);
 var import_http = __toESM(require("http"), 1);
 var import_path = __toESM(require("path"), 1);
+var import_promises = __toESM(require("dns/promises"), 1);
 var import_vite = require("vite");
 var import_genai = require("@google/genai");
 async function startServer() {
@@ -2389,18 +2390,60 @@ ${customTitle ? `\u3010\u6307\u5B9A\u6807\u9898\u3011\uFF1A${customTitle}
       return res.status(500).json({ success: false, error: err.message || "\u751F\u6210\u968F\u7B14\u5931\u8D25" });
     }
   });
+  const isPrivateOrRestrictedIp = (ipRaw) => {
+    const ip = ipRaw.trim().toLowerCase().replace(/^\[|\]$/g, "");
+    if (!ip) return true;
+    const mappedV4 = ip.startsWith("::ffff:") ? ip.slice(7) : ip;
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(mappedV4)) {
+      const parts = mappedV4.split(".").map((n) => parseInt(n, 10));
+      if (parts.some((n) => isNaN(n) || n < 0 || n > 255)) return true;
+      const [a, b] = parts;
+      if (a === 0 || a === 10 || a === 127) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+      if (a >= 224) return true;
+      return false;
+    }
+    if (ip === "::1" || ip === "::" || ip.startsWith("fc") || ip.startsWith("fd") || ip.startsWith("fe80") || ip.startsWith("ff")) {
+      return true;
+    }
+    return false;
+  };
   const validateSafeHttpUrl = (rawUrl) => {
     try {
       const parsed = new URL(rawUrl.trim());
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
       const host = parsed.hostname.toLowerCase();
-      if (host === "localhost" || host === "127.0.0.1" || host === "0.0.0.0" || host === "::1" || host.endsWith(".local") || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host)) {
+      if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || isPrivateOrRestrictedIp(host) && /^[\d.:[\]]+$/.test(host)) {
         return null;
       }
       return parsed;
     } catch {
       return null;
     }
+  };
+  const validateSafePublicUrlWithDns = async (rawUrl) => {
+    const parsed = validateSafeHttpUrl(rawUrl);
+    if (!parsed) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (/^[\d.]+$/.test(host) || host.includes(":")) {
+      return isPrivateOrRestrictedIp(host) ? null : parsed;
+    }
+    try {
+      const results = await Promise.race([
+        import_promises.default.lookup(host, { all: true }),
+        new Promise((resolve) => setTimeout(() => resolve(null), 2500))
+      ]);
+      if (Array.isArray(results) && results.length > 0) {
+        if (results.some((entry) => isPrivateOrRestrictedIp(entry.address))) {
+          return null;
+        }
+      }
+    } catch {
+    }
+    return parsed;
   };
   const parseMcpJsonOrSse = (rawText) => {
     const trimmed = rawText.trim();
@@ -2424,50 +2467,223 @@ ${customTitle ? `\u3010\u6307\u5B9A\u6807\u9898\u3011\uFF1A${customTitle}
       return lastParsed;
     }
   };
-  const sendMcpJsonRpc = async (endpoint, method, params, extraHeaders, sessionId) => {
-    const headers = {
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-      ...extraHeaders || {}
+  const createProxyMcpSession = (endpointUrl, transport, extraHeaders) => {
+    let postEndpoint = endpointUrl;
+    let sessionId;
+    let nextId = 1;
+    let sseController = null;
+    let closed = false;
+    const pendingResolvers = /* @__PURE__ */ new Map();
+    const openSseIfNeeded = async () => {
+      if (transport !== "sse") return;
+      const controller = new AbortController();
+      sseController = controller;
+      const connectTimer = setTimeout(() => controller.abort(), 1e4);
+      try {
+        const resp = await fetch(endpointUrl, {
+          method: "GET",
+          headers: {
+            Accept: "text/event-stream",
+            "Cache-Control": "no-cache",
+            ...extraHeaders || {}
+          },
+          signal: controller.signal
+        });
+        if (!resp.ok) {
+          if (resp.status === 405 || resp.status === 400 || resp.status === 404) {
+            controller.abort();
+            sseController = null;
+            return;
+          }
+          const errTxt = (await resp.text().catch(() => "")).slice(0, 160);
+          throw new Error(`HTTP ${resp.status}${errTxt ? `: ${errTxt}` : ""}`);
+        }
+        const cType = resp.headers.get("content-type") || "";
+        if (!cType.includes("text/event-stream") || !resp.body) {
+          return;
+        }
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let endpointResolved = false;
+        const processChunk = (chunkText) => {
+          buffer += chunkText.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+          let sepIdx = buffer.indexOf("\n\n");
+          while (sepIdx !== -1) {
+            const block = buffer.slice(0, sepIdx);
+            buffer = buffer.slice(sepIdx + 2);
+            sepIdx = buffer.indexOf("\n\n");
+            if (!block.trim()) continue;
+            let eventName = "message";
+            const dataLines = [];
+            for (const line of block.split("\n")) {
+              if (!line || line.startsWith(":")) continue;
+              if (line.startsWith("event:")) {
+                eventName = line.slice(6).trim() || "message";
+              } else if (line.startsWith("data:")) {
+                dataLines.push(line.slice(5).replace(/^ /, ""));
+              }
+            }
+            const payload = dataLines.join("\n").trim();
+            if (!payload) continue;
+            if (eventName === "endpoint") {
+              try {
+                const candidate = new URL(payload, endpointUrl);
+                if (validateSafeHttpUrl(candidate.toString())) {
+                  postEndpoint = candidate.toString();
+                }
+              } catch {
+              }
+              endpointResolved = true;
+            } else {
+              try {
+                const rpc = JSON.parse(payload);
+                if (rpc && rpc.id !== void 0 && rpc.id !== null) {
+                  const waiter = pendingResolvers.get(rpc.id);
+                  if (waiter) {
+                    pendingResolvers.delete(rpc.id);
+                    waiter.resolve(rpc);
+                  }
+                }
+              } catch {
+              }
+            }
+          }
+        };
+        while (!endpointResolved && !closed) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value) processChunk(decoder.decode(value, { stream: true }));
+        }
+        clearTimeout(connectTimer);
+        void (async () => {
+          try {
+            while (!closed) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (value) processChunk(decoder.decode(value, { stream: true }));
+            }
+          } catch (streamErr) {
+            if (!closed) {
+              const err = streamErr instanceof Error ? streamErr : new Error(String(streamErr));
+              for (const [, waiter] of pendingResolvers.entries()) {
+                waiter.reject(err);
+              }
+              pendingResolvers.clear();
+            }
+          }
+        })();
+      } finally {
+        clearTimeout(connectTimer);
+      }
     };
-    if (sessionId) {
-      headers["mcp-session-id"] = sessionId;
-    }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12e3);
-    try {
-      const resp = await fetch(endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: Date.now(),
-          method,
-          params: params || {}
-        }),
-        signal: controller.signal
-      });
-      const text = await resp.text();
-      const respSessionId = resp.headers.get("mcp-session-id") || sessionId;
-      const parsed = parseMcpJsonOrSse(text);
-      if (!resp.ok) {
-        throw new Error(parsed?.error?.message || `HTTP ${resp.status}: ${text.slice(0, 160)}`);
-      }
-      if (parsed?.error) {
-        throw new Error(parsed.error.message || JSON.stringify(parsed.error));
-      }
-      return {
-        data: parsed?.result ?? parsed,
-        sessionId: respSessionId
+    const request = async (method, params) => {
+      const id = nextId++;
+      const headers = {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        ...extraHeaders || {}
       };
-    } finally {
-      clearTimeout(timer);
-    }
+      if (sessionId) headers["mcp-session-id"] = sessionId;
+      let sseWaiter = null;
+      if (transport === "sse" && sseController) {
+        sseWaiter = new Promise((resolve, reject) => {
+          const waitTimer = setTimeout(() => {
+            pendingResolvers.delete(id);
+            reject(new Error(`\u8FDE\u63A5 MCP \u670D\u52A1\u8D85\u65F6 (${method})`));
+          }, 12e3);
+          pendingResolvers.set(id, {
+            resolve: (rpc) => {
+              clearTimeout(waitTimer);
+              resolve(rpc);
+            },
+            reject: (err) => {
+              clearTimeout(waitTimer);
+              reject(err);
+            }
+          });
+        });
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12e3);
+      try {
+        const resp = await fetch(postEndpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method,
+            params: params || {}
+          }),
+          signal: controller.signal
+        });
+        clearTimeout(timer);
+        sessionId = resp.headers.get("mcp-session-id") || sessionId;
+        const text = await resp.text();
+        const parsed = parseMcpJsonOrSse(text);
+        if (!resp.ok) {
+          pendingResolvers.delete(id);
+          throw new Error(parsed?.error?.message || `HTTP ${resp.status}: ${text.slice(0, 160)}`);
+        }
+        if (parsed && (parsed.result !== void 0 || parsed.error)) {
+          pendingResolvers.delete(id);
+          if (parsed.error) {
+            throw new Error(parsed.error.message || JSON.stringify(parsed.error));
+          }
+          return parsed.result ?? parsed;
+        }
+        if (sseWaiter) {
+          const sseRpc = await sseWaiter;
+          if (sseRpc?.error) {
+            throw new Error(sseRpc.error.message || JSON.stringify(sseRpc.error));
+          }
+          return sseRpc?.result ?? sseRpc;
+        }
+        throw new Error(`MCP \u670D\u52A1\u5668\u672A\u8FD4\u56DE\u6709\u6548\u7684 JSON-RPC \u54CD\u5E94 (${method})`);
+      } catch (err) {
+        clearTimeout(timer);
+        pendingResolvers.delete(id);
+        throw err;
+      }
+    };
+    const notify = async (method, params) => {
+      const headers = {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        ...extraHeaders || {}
+      };
+      if (sessionId) headers["mcp-session-id"] = sessionId;
+      try {
+        await fetch(postEndpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ jsonrpc: "2.0", method, params: params || {} })
+        });
+      } catch {
+      }
+    };
+    const close = () => {
+      closed = true;
+      if (sseController) {
+        try {
+          sseController.abort();
+        } catch {
+        }
+        sseController = null;
+      }
+      for (const [, waiter] of pendingResolvers.entries()) {
+        waiter.reject(new Error("MCP \u4F1A\u8BDD\u5DF2\u5173\u95ED"));
+      }
+      pendingResolvers.clear();
+    };
+    return { openSseIfNeeded, request, notify, close };
   };
   app.post("/api/mcp/probe", async (req, res) => {
     const startedAt = Date.now();
+    let mcpSession = null;
     try {
-      const { url, headers } = req.body || {};
+      const { url, transport, headers } = req.body || {};
       const parsedUrl = validateSafeHttpUrl(String(url || ""));
       if (!parsedUrl) {
         return res.status(400).json({
@@ -2483,31 +2699,25 @@ ${customTitle ? `\u3010\u6307\u5B9A\u6807\u9898\u3011\uFF1A${customTitle}
           }
         }
       }
-      let sessionId;
+      mcpSession = createProxyMcpSession(
+        parsedUrl.toString(),
+        typeof transport === "string" ? transport : void 0,
+        safeHeaders
+      );
+      await mcpSession.openSseIfNeeded();
       let serverInfo = null;
       try {
-        const initResp = await sendMcpJsonRpc(
-          parsedUrl.toString(),
-          "initialize",
-          {
-            protocolVersion: "2024-11-05",
-            capabilities: {},
-            clientInfo: { name: "ai-phone-mcp-client", version: "1.0.0" }
-          },
-          safeHeaders
-        );
-        sessionId = initResp.sessionId;
-        serverInfo = initResp.data?.serverInfo || null;
+        const initData = await mcpSession.request("initialize", {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "ai-phone-mcp-client", version: "1.0.0" }
+        });
+        serverInfo = initData?.serverInfo || null;
+        await mcpSession.notify("notifications/initialized", {});
       } catch {
       }
-      const toolsResp = await sendMcpJsonRpc(
-        parsedUrl.toString(),
-        "tools/list",
-        {},
-        safeHeaders,
-        sessionId
-      );
-      const rawTools = Array.isArray(toolsResp.data?.tools) ? toolsResp.data.tools : [];
+      const toolsData = await mcpSession.request("tools/list", {});
+      const rawTools = Array.isArray(toolsData?.tools) ? toolsData.tools : [];
       const tools = rawTools.map((t) => ({
         name: String(t?.name || "unknown_tool"),
         description: String(t?.description || ""),
@@ -2525,12 +2735,15 @@ ${customTitle ? `\u3010\u6307\u5B9A\u6807\u9898\u3011\uFF1A${customTitle}
         error: err?.name === "AbortError" ? "\u8FDE\u63A5 MCP \u670D\u52A1\u8D85\u65F6\uFF0812s\uFF09" : err?.message || "MCP \u63A2\u6D4B\u5931\u8D25",
         latencyMs: Date.now() - startedAt
       });
+    } finally {
+      mcpSession?.close();
     }
   });
   app.post("/api/mcp/call", async (req, res) => {
     const startedAt = Date.now();
+    let mcpSession = null;
     try {
-      const { url, headers, toolName, arguments: toolArgs } = req.body || {};
+      const { url, transport, headers, toolName, arguments: toolArgs } = req.body || {};
       const parsedUrl = validateSafeHttpUrl(String(url || ""));
       if (!parsedUrl) {
         return res.status(400).json({
@@ -2549,34 +2762,28 @@ ${customTitle ? `\u3010\u6307\u5B9A\u6807\u9898\u3011\uFF1A${customTitle}
           }
         }
       }
-      let sessionId;
+      mcpSession = createProxyMcpSession(
+        parsedUrl.toString(),
+        typeof transport === "string" ? transport : void 0,
+        safeHeaders
+      );
+      await mcpSession.openSseIfNeeded();
       try {
-        const initResp = await sendMcpJsonRpc(
-          parsedUrl.toString(),
-          "initialize",
-          {
-            protocolVersion: "2024-11-05",
-            capabilities: {},
-            clientInfo: { name: "ai-phone-mcp-client", version: "1.0.0" }
-          },
-          safeHeaders
-        );
-        sessionId = initResp.sessionId;
+        await mcpSession.request("initialize", {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "ai-phone-mcp-client", version: "1.0.0" }
+        });
+        await mcpSession.notify("notifications/initialized", {});
       } catch {
       }
-      const callResp = await sendMcpJsonRpc(
-        parsedUrl.toString(),
-        "tools/call",
-        {
-          name: toolName,
-          arguments: toolArgs && typeof toolArgs === "object" ? toolArgs : {}
-        },
-        safeHeaders,
-        sessionId
-      );
+      const callData = await mcpSession.request("tools/call", {
+        name: toolName,
+        arguments: toolArgs && typeof toolArgs === "object" ? toolArgs : {}
+      });
       return res.json({
         ok: true,
-        result: callResp.data,
+        result: callData,
         latencyMs: Date.now() - startedAt
       });
     } catch (err) {
@@ -2585,6 +2792,8 @@ ${customTitle ? `\u3010\u6307\u5B9A\u6807\u9898\u3011\uFF1A${customTitle}
         error: err?.name === "AbortError" ? "\u8C03\u7528 MCP \u5DE5\u5177\u8D85\u65F6\uFF0812s\uFF09" : err?.message || "MCP \u5DE5\u5177\u8C03\u7528\u5931\u8D25",
         latencyMs: Date.now() - startedAt
       });
+    } finally {
+      mcpSession?.close();
     }
   });
   app.post("/api/mcp/fetch", async (req, res) => {
@@ -2630,6 +2839,781 @@ ${customTitle ? `\u3010\u6307\u5B9A\u6807\u9898\u3011\uFF1A${customTitle}
         ok: false,
         error: err?.name === "AbortError" ? "\u6293\u53D6\u7F51\u9875\u8D85\u65F6\uFF0810s\uFF09" : err?.message || "\u7F51\u9875\u6293\u53D6\u5931\u8D25",
         latencyMs: Date.now() - startedAt
+      });
+    }
+  });
+  const KNOWN_LINK_APPS = [
+    { match: /(?:^|\.)(?:bilibili\.com|b23\.tv|biligame\.com|bili2233\.cn)$/i, appName: "\u54D4\u54E9\u54D4\u54E9" },
+    { match: /(?:^|\.)(?:xiaohongshu\.com|xhslink\.com|xhslink\.cn|xhs\.com|rednote\.com)$/i, appName: "\u5C0F\u7EA2\u4E66" },
+    { match: /(?:^|\.)(?:douyin\.com|iesdouyin\.com)$/i, appName: "\u6296\u97F3" },
+    { match: /(?:^|\.)(?:mp\.weixin\.qq\.com|weixin\.qq\.com)$/i, appName: "\u5FAE\u4FE1\u516C\u4F17\u53F7" },
+    { match: /(?:^|\.)(?:weibo\.com|weibo\.cn|t\.cn)$/i, appName: "\u5FAE\u535A" },
+    { match: /(?:^|\.)(?:zhihu\.com)$/i, appName: "\u77E5\u4E4E" },
+    { match: /(?:^|\.)(?:music\.163\.com|163cn\.tv)$/i, appName: "\u7F51\u6613\u4E91\u97F3\u4E50" },
+    { match: /(?:^|\.)(?:y\.qq\.com)$/i, appName: "QQ\u97F3\u4E50" },
+    { match: /(?:^|\.)(?:kugou\.com)$/i, appName: "\u9177\u72D7\u97F3\u4E50" },
+    { match: /(?:^|\.)(?:kuwo\.cn)$/i, appName: "\u9177\u6211\u97F3\u4E50" },
+    { match: /(?:^|\.)(?:taobao\.com|tb\.cn|tmall\.com)$/i, appName: "\u6DD8\u5B9D" },
+    { match: /(?:^|\.)(?:jd\.com|3\.cn)$/i, appName: "\u4EAC\u4E1C" },
+    { match: /(?:^|\.)(?:pinduoduo\.com|yangkeduo\.com)$/i, appName: "\u62FC\u591A\u591A" },
+    { match: /(?:^|\.)(?:douban\.com)$/i, appName: "\u8C46\u74E3" },
+    { match: /(?:^|\.)(?:tieba\.baidu\.com)$/i, appName: "\u767E\u5EA6\u8D34\u5427" },
+    { match: /(?:^|\.)(?:baidu\.com)$/i, appName: "\u767E\u5EA6" },
+    { match: /(?:^|\.)(?:github\.com)$/i, appName: "GitHub" },
+    { match: /(?:^|\.)(?:youtube\.com|youtu\.be)$/i, appName: "YouTube" },
+    { match: /(?:^|\.)(?:x\.com|twitter\.com)$/i, appName: "X" },
+    { match: /(?:^|\.)(?:instagram\.com)$/i, appName: "Instagram" },
+    { match: /(?:^|\.)(?:tiktok\.com)$/i, appName: "TikTok" },
+    { match: /(?:^|\.)(?:spotify\.com)$/i, appName: "Spotify" },
+    { match: /(?:^|\.)(?:apple\.com)$/i, appName: "Apple" },
+    { match: /(?:^|\.)(?:notion\.so|notion\.site)$/i, appName: "Notion" },
+    { match: /(?:^|\.)(?:juejin\.cn)$/i, appName: "\u6398\u91D1" },
+    { match: /(?:^|\.)(?:csdn\.net)$/i, appName: "CSDN" },
+    { match: /(?:^|\.)(?:sspai\.com)$/i, appName: "\u5C11\u6570\u6D3E" },
+    { match: /(?:^|\.)(?:lofter\.com)$/i, appName: "LOFTER" },
+    { match: /(?:^|\.)(?:pixiv\.net)$/i, appName: "Pixiv" },
+    { match: /(?:^|\.)(?:archiveofourown\.org)$/i, appName: "AO3" },
+    { match: /(?:^|\.)(?:kuaishou\.com)$/i, appName: "\u5FEB\u624B" },
+    { match: /(?:^|\.)(?:iqiyi\.com)$/i, appName: "\u7231\u5947\u827A" },
+    { match: /(?:^|\.)(?:v\.qq\.com)$/i, appName: "\u817E\u8BAF\u89C6\u9891" },
+    { match: /(?:^|\.)(?:youku\.com)$/i, appName: "\u4F18\u9177" },
+    { match: /(?:^|\.)(?:mgtv\.com)$/i, appName: "\u8292\u679CTV" },
+    { match: /(?:^|\.)(?:feishu\.cn)$/i, appName: "\u98DE\u4E66" },
+    { match: /(?:^|\.)(?:yuque\.com)$/i, appName: "\u8BED\u96C0" },
+    { match: /(?:^|\.)(?:toutiao\.com)$/i, appName: "\u4ECA\u65E5\u5934\u6761" },
+    { match: /(?:^|\.)(?:reddit\.com)$/i, appName: "Reddit" },
+    { match: /(?:^|\.)(?:medium\.com)$/i, appName: "Medium" }
+  ];
+  const inferAppNameFromHostname = (hostname) => {
+    const cleanHost = hostname.toLowerCase().replace(/^www\./, "");
+    const matched = KNOWN_LINK_APPS.find((item) => item.match.test(cleanHost));
+    return matched ? matched.appName : cleanHost;
+  };
+  const decodeHtmlEntities = (input) => {
+    return input.replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 1114111 ? String.fromCodePoint(cp) : "";
+    }).replace(/&#(\d+);/g, (_m, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 1114111 ? String.fromCodePoint(cp) : "";
+    }).replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'").replace(/\s+/g, " ").trim();
+  };
+  const stripHtmlTags = (input) => {
+    return decodeHtmlEntities(
+      String(input || "").replace(/<br\s*\/?>/gi, " ").replace(/<[^>]+>/g, " ")
+    );
+  };
+  const parseHtmlTagAttributes = (tagStr) => {
+    const attrs = {};
+    const attrRegex = /([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+    let match;
+    while ((match = attrRegex.exec(tagStr)) !== null) {
+      const key = match[1].toLowerCase();
+      const val = match[2] ?? match[3] ?? match[4] ?? "";
+      attrs[key] = val;
+    }
+    return attrs;
+  };
+  const resolveSafeImageUrl = (rawCandidate, baseUrl) => {
+    const cleaned = decodeHtmlEntities(String(rawCandidate || "").replace(/\\u002F/gi, "/").replace(/\\\//g, "/")).trim();
+    if (!cleaned || /^data:/i.test(cleaned) || /^javascript:/i.test(cleaned)) return "";
+    try {
+      const resolved = new URL(cleaned, baseUrl);
+      if (!validateSafeHttpUrl(resolved.toString())) return "";
+      if (resolved.protocol === "http:" && baseUrl.protocol === "https:") {
+        resolved.protocol = "https:";
+      }
+      return resolved.toString();
+    } catch {
+      return "";
+    }
+  };
+  const isAntiBotOrPlaceholderTitle = (rawTitle) => {
+    const t = String(rawTitle || "").trim();
+    if (!t) return true;
+    return /^(?:403\s*forbidden|404\s*not\s*found|just a moment|attention required|access denied|sina visitor system|visitor system|请稍候|安全验证|环境异常|访问验证|页面不存在|验证|登录(?:\s*[-–—|｜].*)?|sign\s*in(?:\s*[-–—|｜].*)?|log\s*in(?:\s*[-–—|｜].*)?|rednote\s*[-–—]\s*share.*|微博\s*[-–—]\s*随时随地发现新鲜事|小红书\s*[-–—]\s*你的生活.*|抖音\s*[-–—]\s*记录美好生活|知乎\s*[-–—]\s*有问题，就会有答案)$/i.test(
+      t
+    );
+  };
+  const isPlaceholderDescription = (rawDesc) => {
+    const d = String(rawDesc || "").trim();
+    if (!d) return false;
+    return /^(?:来小红书，?和全世界最有趣的人做朋友|小红书，?标记我的生活|随时随地发现新鲜事|记录美好生活).*$/i.test(
+      d
+    );
+  };
+  const cleanPlatformTitle = (rawTitle, appName) => {
+    let t = decodeHtmlEntities(String(rawTitle || "")).trim();
+    if (!t || isAntiBotOrPlaceholderTitle(t)) return "";
+    t = t.replace(/\s*[-–—_|｜]\s*(?:小红书|rednote|微博|知乎|抖音|豆瓣|哔哩哔哩(?:_bilibili)?|bilibili|微信公众号)\s*$/i, "").replace(/\s*_哔哩哔哩_bilibili\s*$/i, "").trim();
+    if (appName && (t.toLowerCase() === appName.toLowerCase() || t.toLowerCase() === "rednote")) return "";
+    return t;
+  };
+  const extractShareCopyHints = (rawInput) => {
+    const cleaned = String(rawInput || "").replace(/https?:\/\/[^\s<>"'\u4e00-\u9fa5\u3000-\u303f\uff00-\uffef]+/gi, " ").replace(/^\s*\d+(?:\.\d+)?\s+/, "").replace(/(?:保留这段|复制后打开|复制这段|打开)(?:.*?)(?:【[^】]*】|小红书|抖音|淘宝|微博|快手|哔哩哔哩|瞧瞧|看看|查看).*$/i, "").replace(/复制打开抖音，看看/gi, "").replace(/\b\d{2}\/\d{2}\s+[A-Za-z0-9@/:._-]+\s*$/g, "").trim();
+    if (!cleaned) return { hintTitle: "", hintDescription: "" };
+    const lines = cleaned.split(/\r?\n+/).map((line) => line.replace(/^[【\[]|[】\]]$/g, "").replace(/\s+/g, " ").trim()).filter((line) => line.length >= 2);
+    if (lines.length === 0) return { hintTitle: "", hintDescription: "" };
+    if (lines.length === 1) {
+      const text = lines[0];
+      if (text.length <= 42) {
+        return { hintTitle: text.slice(0, 140), hintDescription: "" };
+      }
+      const splitIdx = text.search(/[。！？!?\n]/);
+      if (splitIdx >= 6 && splitIdx <= 42) {
+        return {
+          hintTitle: text.slice(0, splitIdx).trim().slice(0, 140),
+          hintDescription: text.slice(splitIdx + 1).trim().slice(0, 220)
+        };
+      }
+      return {
+        hintTitle: text.slice(0, 42).trim(),
+        hintDescription: text.slice(0, 220)
+      };
+    }
+    return {
+      hintTitle: lines[0].slice(0, 140),
+      hintDescription: lines.slice(1).join(" ").slice(0, 220)
+    };
+  };
+  const findFirstMatchingJsonValue = (root, predicate, maxDepth = 8) => {
+    if (!root || typeof root !== "object" || maxDepth < 0) return null;
+    if (predicate(root)) return root;
+    const values = Array.isArray(root) ? root : Object.values(root);
+    for (const val of values) {
+      if (val && typeof val === "object") {
+        const found = findFirstMatchingJsonValue(val, predicate, maxDepth - 1);
+        if (found) return found;
+      }
+    }
+    return null;
+  };
+  const extractHtmlPreviewMetadata = (html, finalUrl) => {
+    const metaValues = /* @__PURE__ */ new Map();
+    const metaTags = html.match(/<meta\b[^>]*>/gi) || [];
+    for (const tag of metaTags) {
+      const attrs = parseHtmlTagAttributes(tag);
+      const key = (attrs.property || attrs.name || attrs.itemprop || "").toLowerCase().trim();
+      const val = attrs.content || "";
+      if (key && val && !metaValues.has(key)) {
+        metaValues.set(key, decodeHtmlEntities(val));
+      }
+    }
+    const linkIcons = {};
+    const linkTags = html.match(/<link\b[^>]*>/gi) || [];
+    for (const tag of linkTags) {
+      const attrs = parseHtmlTagAttributes(tag);
+      const rel = (attrs.rel || "").toLowerCase();
+      const href = attrs.href || "";
+      if (!href) continue;
+      if (rel.includes("apple-touch-icon") && !linkIcons.apple) {
+        linkIcons.apple = href;
+      } else if (rel.includes("icon") && !linkIcons.icon) {
+        linkIcons.icon = href;
+      } else if (rel === "image_src" && !linkIcons.imageSrc) {
+        linkIcons.imageSrc = href;
+      }
+    }
+    const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const htmlTitle = titleMatch ? decodeHtmlEntities(titleMatch[1]) : "";
+    let rawTitle = metaValues.get("og:title") || metaValues.get("twitter:title") || metaValues.get("title") || htmlTitle;
+    let rawDescription = metaValues.get("og:description") || metaValues.get("twitter:description") || metaValues.get("description") || "";
+    let rawCover = metaValues.get("og:image:secure_url") || metaValues.get("og:image") || metaValues.get("twitter:image:src") || metaValues.get("twitter:image") || metaValues.get("image") || linkIcons.imageSrc || "";
+    const siteNameFromMeta = metaValues.get("og:site_name") || metaValues.get("application-name") || metaValues.get("apple-mobile-web-app-title") || "";
+    const hostLower = finalUrl.hostname.toLowerCase();
+    if (!rawTitle || !rawDescription || !rawCover || isAntiBotOrPlaceholderTitle(rawTitle)) {
+      const ldMatches = html.match(/<script[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi) || [];
+      for (const block of ldMatches) {
+        const inner = block.replace(/^<script[^>]*>/i, "").replace(/<\/script>$/i, "").trim();
+        if (!inner) continue;
+        try {
+          const parsed = JSON.parse(inner);
+          const item = Array.isArray(parsed) ? parsed[0] : parsed;
+          if (item && typeof item === "object") {
+            if ((!rawTitle || isAntiBotOrPlaceholderTitle(rawTitle)) && (item.headline || item.name)) {
+              rawTitle = String(item.headline || item.name);
+            }
+            if (!rawDescription && item.description) {
+              rawDescription = String(item.description);
+            }
+            if (!rawCover) {
+              const ldImg = Array.isArray(item.image) ? item.image[0]?.url || item.image[0] : typeof item.image === "object" ? item.image?.url : item.image || item.thumbnailUrl;
+              if (typeof ldImg === "string") rawCover = ldImg;
+            }
+          }
+        } catch {
+        }
+      }
+    }
+    if (hostLower.includes("xiaohongshu.com") || hostLower.includes("xhslink.com") || hostLower.includes("xhslink.cn") || hostLower.includes("rednote.com")) {
+      const stateMatch = html.match(
+        /window\.__INITIAL_STATE__\s*=\s*(\{[\s\S]*?\})\s*(?:;|<\/script>)/i
+      );
+      if (stateMatch?.[1]) {
+        try {
+          const sanitizedJson = stateMatch[1].replace(/:\s*undefined\b/g, ":null");
+          const state = JSON.parse(sanitizedJson);
+          const noteObj = state?.noteData?.data?.noteData || findFirstMatchingJsonValue(
+            state,
+            (obj) => obj && typeof obj === "object" && (typeof obj.title === "string" || typeof obj.desc === "string") && (Array.isArray(obj.imageList) || typeof obj.noteId === "string" || obj.type === "normal" || obj.type === "video")
+          );
+          if (noteObj) {
+            const noteTitle = decodeHtmlEntities(String(noteObj.title || "")).trim();
+            const noteDesc = decodeHtmlEntities(String(noteObj.desc || "")).trim();
+            const authorName = decodeHtmlEntities(String(noteObj.user?.nickname || noteObj.user?.nickName || "")).trim();
+            if (noteTitle) {
+              rawTitle = noteTitle;
+            } else if (noteDesc && (!rawTitle || isAntiBotOrPlaceholderTitle(rawTitle))) {
+              const firstLine = noteDesc.split(/\n/)[0]?.trim() || noteDesc;
+              rawTitle = firstLine.slice(0, 48);
+            } else if (authorName && (!rawTitle || isAntiBotOrPlaceholderTitle(rawTitle))) {
+              rawTitle = `${authorName}\u7684\u5C0F\u7EA2\u4E66\u7B14\u8BB0`;
+            }
+            if (noteDesc && (!rawDescription || isPlaceholderDescription(rawDescription) || rawDescription.length < noteDesc.length)) {
+              rawDescription = noteDesc;
+            }
+            if (!rawCover && Array.isArray(noteObj.imageList) && noteObj.imageList.length > 0) {
+              const firstImg = noteObj.imageList[0];
+              rawCover = firstImg?.urlDefault || firstImg?.urlPre || firstImg?.url || firstImg?.infoList?.[0]?.url || "";
+            }
+          }
+        } catch {
+        }
+      }
+      if (!rawCover) {
+        const xhsImgMatch = html.match(/https?:\/\/(?:sns-[a-z0-9-]+\.(?:xhscdn|rednotecdn)\.com\/[^"'\s\\<>]+|ci\.xiaohongshu\.com\/[^"'\s\\<>]+)/i);
+        if (xhsImgMatch?.[0]) {
+          rawCover = xhsImgMatch[0];
+        }
+      }
+    }
+    if (hostLower.includes("weibo.cn") || hostLower.includes("weibo.com")) {
+      const renderMatch = html.match(/var\s+\$render_data\s*=\s*(\[[\s\S]*?\])\s*(?:\[0\]|;)/i);
+      if (renderMatch?.[1]) {
+        try {
+          const parsed = JSON.parse(renderMatch[1]);
+          const status = parsed?.[0]?.status || parsed?.status;
+          if (status && typeof status === "object") {
+            const postText = stripHtmlTags(status.text || status.raw_text || "");
+            const pageTitle = decodeHtmlEntities(String(status.page_info?.title || "")).trim();
+            const author = decodeHtmlEntities(String(status.user?.screen_name || "")).trim();
+            if (pageTitle) {
+              rawTitle = pageTitle;
+            } else if (author && (!rawTitle || isAntiBotOrPlaceholderTitle(rawTitle))) {
+              rawTitle = `${author}\u7684\u5FAE\u535A`;
+            } else if (postText && (!rawTitle || isAntiBotOrPlaceholderTitle(rawTitle))) {
+              rawTitle = postText.slice(0, 42);
+            }
+            if (postText && !rawDescription) {
+              rawDescription = postText;
+            }
+            if (!rawCover) {
+              rawCover = status.page_info?.page_pic?.url || status.pics?.[0]?.large?.url || status.pics?.[0]?.url || status.retweeted_status?.pics?.[0]?.url || status.user?.avatar_hd || "";
+            }
+          }
+        } catch {
+        }
+      }
+    }
+    if (hostLower.includes("douyin.com") || hostLower.includes("iesdouyin.com")) {
+      const renderScript = html.match(/<script[^>]*id=["']RENDER_DATA["'][^>]*>([\s\S]*?)<\/script>/i);
+      const routerMatch = html.match(/window\._ROUTER_DATA\s*=\s*(\{[\s\S]*?\})\s*(?:;|<\/script>)/i);
+      const jsonCandidates = [];
+      if (renderScript?.[1]) {
+        try {
+          jsonCandidates.push(JSON.parse(decodeURIComponent(renderScript[1].trim())));
+        } catch {
+        }
+      }
+      if (routerMatch?.[1]) {
+        try {
+          jsonCandidates.push(JSON.parse(routerMatch[1].replace(/:\s*undefined\b/g, ":null")));
+        } catch {
+        }
+      }
+      for (const data of jsonCandidates) {
+        const videoItem = findFirstMatchingJsonValue(
+          data,
+          (obj) => obj && typeof obj === "object" && typeof obj.desc === "string" && (obj.video || obj.author)
+        );
+        if (videoItem) {
+          const dyDesc = decodeHtmlEntities(String(videoItem.desc || "")).trim();
+          const dyAuthor = decodeHtmlEntities(String(videoItem.author?.nickname || "")).trim();
+          if (dyDesc && (!rawTitle || isAntiBotOrPlaceholderTitle(rawTitle))) {
+            rawTitle = dyDesc.slice(0, 48);
+          } else if (dyAuthor && (!rawTitle || isAntiBotOrPlaceholderTitle(rawTitle))) {
+            rawTitle = `${dyAuthor}\u7684\u6296\u97F3\u4F5C\u54C1`;
+          }
+          if (dyDesc && !rawDescription) {
+            rawDescription = dyDesc;
+          }
+          if (!rawCover) {
+            rawCover = videoItem.video?.cover?.url_list?.[0] || videoItem.video?.origin_cover?.url_list?.[0] || videoItem.author?.avatar_thumb?.url_list?.[0] || "";
+          }
+          break;
+        }
+      }
+    }
+    if (hostLower.includes("mp.weixin.qq.com")) {
+      if (!rawTitle || isAntiBotOrPlaceholderTitle(rawTitle)) {
+        const msgTitle = html.match(/var\s+msg_title\s*=\s*["']([^"']+)["']/i);
+        if (msgTitle?.[1]) rawTitle = decodeHtmlEntities(msgTitle[1]);
+      }
+      if (!rawDescription) {
+        const msgDesc = html.match(/var\s+msg_desc\s*=\s*["']([^"']+)["']/i);
+        if (msgDesc?.[1]) rawDescription = decodeHtmlEntities(msgDesc[1]);
+      }
+      if (!rawCover) {
+        const msgCdn = html.match(/var\s+msg_cdn_url\s*=\s*["']([^"']+)["']/i);
+        if (msgCdn?.[1]) rawCover = msgCdn[1];
+      }
+    }
+    if (!rawTitle || isAntiBotOrPlaceholderTitle(rawTitle)) {
+      const h1Match = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+      if (h1Match?.[1]) {
+        const h1Text = stripHtmlTags(h1Match[1]).slice(0, 120);
+        if (h1Text && !isAntiBotOrPlaceholderTitle(h1Text)) {
+          rawTitle = h1Text;
+        }
+      }
+    }
+    if (!rawDescription) {
+      const pMatches = html.match(/<p[^>]*>([\s\S]*?)<\/p>/gi) || [];
+      for (const pTag of pMatches.slice(0, 12)) {
+        const pText = stripHtmlTags(pTag);
+        if (pText.length >= 16 && !isPlaceholderDescription(pText)) {
+          rawDescription = pText.slice(0, 220);
+          break;
+        }
+      }
+    }
+    if (!rawCover) {
+      const imgTags = html.match(/<img\b[^>]*>/gi) || [];
+      for (const tag of imgTags.slice(0, 30)) {
+        const attrs = parseHtmlTagAttributes(tag);
+        const candidate = attrs.src || attrs["data-src"] || attrs["data-original"] || "";
+        if (!candidate || /^data:/i.test(candidate) || /(?:\.ico|\.svg|1x1|spacer|pixel|captcha|qrcode|favicon)/i.test(candidate)) {
+          continue;
+        }
+        const safeCandidate = resolveSafeImageUrl(candidate, finalUrl);
+        if (safeCandidate) {
+          rawCover = safeCandidate;
+          break;
+        }
+      }
+    }
+    const mappedApp = inferAppNameFromHostname(finalUrl.hostname);
+    const isKnownMapped = mappedApp !== finalUrl.hostname.toLowerCase().replace(/^www\./, "");
+    const appName = (isKnownMapped ? mappedApp : siteNameFromMeta || mappedApp).slice(0, 40);
+    const cleanedTitle = cleanPlatformTitle(rawTitle, appName);
+    let cleanedDesc = decodeHtmlEntities(rawDescription || "").trim();
+    if (isPlaceholderDescription(cleanedDesc)) {
+      cleanedDesc = "";
+    }
+    if (cleanedDesc && cleanedTitle && cleanedDesc === cleanedTitle) {
+      cleanedDesc = "";
+    }
+    const cover = resolveSafeImageUrl(rawCover, finalUrl);
+    const appIcon = resolveSafeImageUrl(linkIcons.apple || linkIcons.icon || "", finalUrl) || `${finalUrl.origin}/favicon.ico`;
+    return {
+      title: cleanedTitle.slice(0, 140),
+      description: cleanedDesc.slice(0, 220),
+      cover,
+      appName,
+      appIcon
+    };
+  };
+  const LINK_UA_DESKTOP = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+  const LINK_UA_MOBILE = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+  const LINK_UA_WECHAT = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50(0x18003237) NetType/WIFI Language/zh_CN";
+  const fetchHtmlDocumentWithRedirects = async (startUrl, userAgent, referer) => {
+    let currentUrl = startUrl;
+    let finalResponse = null;
+    for (let hop = 0; hop < 6; hop++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 7500);
+      try {
+        const resp = await fetch(currentUrl.toString(), {
+          method: "GET",
+          redirect: "manual",
+          headers: {
+            "User-Agent": userAgent,
+            Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            ...referer ? { Referer: referer } : {}
+          },
+          signal: controller.signal
+        });
+        if (resp.status >= 300 && resp.status < 400) {
+          const loc = resp.headers.get("location");
+          if (!loc) {
+            finalResponse = resp;
+            break;
+          }
+          try {
+            await resp.body?.cancel();
+          } catch {
+          }
+          const nextCandidate = new URL(loc, currentUrl).toString();
+          const safeNext = await validateSafePublicUrlWithDns(nextCandidate);
+          if (!safeNext) {
+            return {
+              finalUrl: currentUrl,
+              html: "",
+              blockedRedirectError: "\u94FE\u63A5\u91CD\u5B9A\u5411\u5230\u4E0D\u53D7\u652F\u6301\u6216\u5185\u7F51\u5730\u5740\uFF0C\u5DF2\u963B\u6B62\u8BFB\u53D6\u3002"
+            };
+          }
+          currentUrl = safeNext;
+          continue;
+        }
+        finalResponse = resp;
+        break;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    let html = "";
+    if (finalResponse && finalResponse.body) {
+      const contentType = (finalResponse.headers.get("content-type") || "").toLowerCase();
+      if (contentType.includes("text/html") || contentType.includes("application/xhtml") || !contentType) {
+        const reader = finalResponse.body.getReader();
+        const chunks = [];
+        let totalBytes = 0;
+        const MAX_HTML_BYTES = 1536 * 1024;
+        while (totalBytes < MAX_HTML_BYTES) {
+          const { value, done } = await reader.read();
+          if (done || !value) break;
+          chunks.push(value);
+          totalBytes += value.byteLength;
+        }
+        try {
+          await reader.cancel();
+        } catch {
+        }
+        const merged = new Uint8Array(totalBytes);
+        let offset = 0;
+        for (const chunk of chunks) {
+          merged.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        html = new TextDecoder("utf-8", { fatal: false }).decode(merged);
+        const charsetMatch = contentType.match(/charset\s*=\s*([a-zA-Z0-9_-]+)/i) || html.match(/charset\s*=\s*["']?\s*([a-zA-Z0-9_-]+)/i);
+        const detectedCharset = (charsetMatch?.[1] || "").toLowerCase();
+        if (detectedCharset === "gbk" || detectedCharset === "gb2312" || detectedCharset === "gb18030") {
+          try {
+            html = new TextDecoder("gb18030", { fatal: false }).decode(merged);
+          } catch {
+          }
+        }
+        if (html.length < 24e3) {
+          const refreshMatch = html.match(
+            /<meta[^>]*http-equiv\s*=\s*["']refresh["'][^>]*content\s*=\s*["'][^"']*url=([^"'\s>]+)/i
+          );
+          if (refreshMatch?.[1]) {
+            const refreshCandidate = new URL(decodeHtmlEntities(refreshMatch[1]), currentUrl).toString();
+            const safeRefresh = await validateSafePublicUrlWithDns(refreshCandidate);
+            if (safeRefresh && safeRefresh.toString() !== currentUrl.toString()) {
+              return fetchHtmlDocumentWithRedirects(safeRefresh, userAgent, currentUrl.origin);
+            }
+          }
+        }
+      } else {
+        try {
+          await finalResponse.body.cancel();
+        } catch {
+        }
+      }
+    }
+    return { finalUrl: currentUrl, html };
+  };
+  const inferImageRefererForHost = (imgHost, refParam) => {
+    const h = imgHost.toLowerCase();
+    if (/(?:^|\.)(?:sinaimg\.cn|weibo\.cn|weibo\.com)$/.test(h)) return "https://weibo.com/";
+    if (/(?:^|\.)hdslb\.com$/.test(h)) return "https://www.bilibili.com/";
+    if (/(?:^|\.)(?:qpic\.cn|qlogo\.cn)$/.test(h)) return "https://mp.weixin.qq.com/";
+    if (/(?:^|\.)(?:xhscdn\.com|rednotecdn\.com)$/.test(h)) return "https://www.xiaohongshu.com/";
+    if (/(?:^|\.)douyinpic\.com$/.test(h)) return "https://www.douyin.com/";
+    if (/(?:^|\.)zhimg\.com$/.test(h)) return "https://www.zhihu.com/";
+    if (/(?:^|\.)126\.net$/.test(h)) return "https://music.163.com/";
+    if (refParam) {
+      const parsedRef = validateSafeHttpUrl(refParam);
+      if (parsedRef) return `${parsedRef.origin}/`;
+    }
+    return void 0;
+  };
+  app.get("/api/link-image", async (req, res) => {
+    try {
+      const rawImageUrl = String(req.query?.url || "").trim();
+      const rawRefUrl = String(req.query?.ref || "").trim();
+      let currentUrl = await validateSafePublicUrlWithDns(rawImageUrl);
+      if (!currentUrl) {
+        return res.status(400).end("Invalid image URL");
+      }
+      let finalResp = null;
+      for (let hop = 0; hop < 4; hop++) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 7500);
+        try {
+          const referer = inferImageRefererForHost(currentUrl.hostname, rawRefUrl);
+          const resp = await fetch(currentUrl.toString(), {
+            method: "GET",
+            redirect: "manual",
+            headers: {
+              "User-Agent": LINK_UA_DESKTOP,
+              Accept: "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+              ...referer ? { Referer: referer } : {}
+            },
+            signal: controller.signal
+          });
+          if (resp.status >= 300 && resp.status < 400) {
+            const loc = resp.headers.get("location");
+            if (!loc) {
+              finalResp = resp;
+              break;
+            }
+            try {
+              await resp.body?.cancel();
+            } catch {
+            }
+            const nextSafe = await validateSafePublicUrlWithDns(new URL(loc, currentUrl).toString());
+            if (!nextSafe) {
+              return res.status(400).end("Blocked redirect");
+            }
+            currentUrl = nextSafe;
+            continue;
+          }
+          finalResp = resp;
+          break;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      if (!finalResp || !finalResp.ok || !finalResp.body) {
+        try {
+          await finalResp?.body?.cancel();
+        } catch {
+        }
+        return res.status(404).end("Image fetch failed");
+      }
+      const contentType = (finalResp.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+      if (!/^image\/(?:jpeg|jpg|png|webp|gif|avif|bmp|x-icon|vnd\.microsoft\.icon)$/i.test(contentType)) {
+        try {
+          await finalResp.body.cancel();
+        } catch {
+        }
+        return res.status(415).end("Unsupported image media type");
+      }
+      const reader = finalResp.body.getReader();
+      const chunks = [];
+      let totalBytes = 0;
+      const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+      while (totalBytes < MAX_IMAGE_BYTES) {
+        const { value, done } = await reader.read();
+        if (done || !value) break;
+        chunks.push(value);
+        totalBytes += value.byteLength;
+      }
+      try {
+        await reader.cancel();
+      } catch {
+      }
+      const merged = Buffer.concat(chunks, totalBytes);
+      res.setHeader("Content-Type", contentType);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Content-Security-Policy", "default-src 'none'");
+      res.setHeader("Cache-Control", "public, max-age=86400");
+      return res.send(merged);
+    } catch {
+      return res.status(502).end("Image proxy error");
+    }
+  });
+  app.post("/api/link-preview", async (req, res) => {
+    try {
+      const rawInput = String(req.body?.url || "").trim();
+      const urlMatch = rawInput.match(/https?:\/\/[^\s<>"'\u4e00-\u9fa5\u3000-\u303f\uff00-\uffef]+/i);
+      let extractedRawUrl = (urlMatch ? urlMatch[0] : rawInput).replace(/[.,;:!?)\]}>」』】》]+$/, "");
+      extractedRawUrl = extractedRawUrl.replace(
+        /^(https?:\/\/music\.163\.com)\/#\/((?:song|playlist|album|djradio|program|artist)\?[^#\s]+)/i,
+        "$1/$2"
+      );
+      const initialUrl = await validateSafePublicUrlWithDns(extractedRawUrl);
+      if (!initialUrl) {
+        return res.status(400).json({
+          ok: false,
+          error: "\u8BF7\u8F93\u5165\u6709\u6548\u7684\u516C\u7F51 HTTP / HTTPS \u94FE\u63A5\u3002"
+        });
+      }
+      const initialHost = initialUrl.hostname.toLowerCase();
+      const isWechatArticleHost = /mp\.weixin\.qq\.com/i.test(initialHost);
+      const isMobileSocialHost = /(?:xhslink\.com|xhslink\.cn|xiaohongshu\.com|rednote\.com|weibo\.com|weibo\.cn|t\.cn|douyin\.com|iesdouyin\.com|b23\.tv|163cn\.tv|music\.163\.com)/i.test(
+        initialHost
+      );
+      const primaryUa = isWechatArticleHost ? LINK_UA_WECHAT : isMobileSocialHost ? LINK_UA_MOBILE : LINK_UA_DESKTOP;
+      const firstPass = await fetchHtmlDocumentWithRedirects(initialUrl, primaryUa);
+      if (firstPass.blockedRedirectError) {
+        return res.status(400).json({
+          ok: false,
+          error: firstPass.blockedRedirectError
+        });
+      }
+      let currentUrl = firstPass.finalUrl;
+      let domain = currentUrl.hostname.toLowerCase().replace(/^www\./, "");
+      let fallbackAppName = inferAppNameFromHostname(currentUrl.hostname);
+      let meta = firstPass.html ? extractHtmlPreviewMetadata(firstPass.html, currentUrl) : {
+        title: "",
+        description: "",
+        cover: "",
+        appName: fallbackAppName,
+        appIcon: `${currentUrl.origin}/favicon.ico`
+      };
+      const isGateOrLoginUrl = (u) => /\/(?:login|signin|passport|visitor)/i.test(u.pathname) || /visitor\.passport\.weibo\.cn/i.test(u.hostname);
+      const landedOnLoginGate = isGateOrLoginUrl(currentUrl);
+      if (!meta.title || !meta.cover || landedOnLoginGate) {
+        const retryUa = isMobileSocialHost ? LINK_UA_DESKTOP : LINK_UA_MOBILE;
+        try {
+          const secondPass = await fetchHtmlDocumentWithRedirects(initialUrl, retryUa);
+          if (!secondPass.blockedRedirectError && secondPass.html) {
+            const retryMeta = extractHtmlPreviewMetadata(secondPass.html, secondPass.finalUrl);
+            const retryLoginGate = isGateOrLoginUrl(secondPass.finalUrl);
+            if (!retryLoginGate && (retryMeta.title || retryMeta.cover)) {
+              currentUrl = secondPass.finalUrl;
+              domain = currentUrl.hostname.toLowerCase().replace(/^www\./, "");
+              fallbackAppName = inferAppNameFromHostname(currentUrl.hostname);
+              if (retryMeta.title) meta.title = retryMeta.title;
+              if (retryMeta.description) meta.description = retryMeta.description;
+              if (retryMeta.cover) meta.cover = retryMeta.cover;
+              if (retryMeta.appIcon) meta.appIcon = retryMeta.appIcon;
+              if (retryMeta.appName) meta.appName = retryMeta.appName;
+            }
+          }
+        } catch {
+        }
+      }
+      if (isGateOrLoginUrl(currentUrl) && (initialHost.includes("weibo.") || currentUrl.hostname.includes("weibo."))) {
+        const targetParam = currentUrl.searchParams.get("url");
+        const cleanTarget = targetParam ? validateSafeHttpUrl(targetParam) : null;
+        currentUrl = cleanTarget || initialUrl;
+        domain = currentUrl.hostname.toLowerCase().replace(/^www\./, "");
+        fallbackAppName = inferAppNameFromHostname(currentUrl.hostname);
+        meta.appIcon = `${currentUrl.origin}/favicon.ico`;
+        if (!meta.appName || /visitor/i.test(meta.appName)) {
+          meta.appName = "\u5FAE\u535A";
+        }
+      }
+      const weiboHost = currentUrl.hostname.toLowerCase();
+      if (weiboHost.includes("weibo.com") || weiboHost.includes("weibo.cn")) {
+        const weiboIdMatch = currentUrl.pathname.match(/\/\d+\/([A-Za-z0-9]+)/) || currentUrl.pathname.match(/\/(?:detail|status)\/([A-Za-z0-9]+)/i) || initialUrl.pathname.match(/\/\d+\/([A-Za-z0-9]+)/) || initialUrl.pathname.match(/\/(?:detail|status)\/([A-Za-z0-9]+)/i);
+        if (weiboIdMatch?.[1] && (!meta.title || !meta.description || !meta.cover)) {
+          try {
+            const weiboApi = `https://m.weibo.cn/statuses/show?id=${encodeURIComponent(weiboIdMatch[1])}`;
+            const safeWeiboApi = await validateSafePublicUrlWithDns(weiboApi);
+            if (safeWeiboApi) {
+              const ctrl = new AbortController();
+              const t = setTimeout(() => ctrl.abort(), 5e3);
+              try {
+                const wResp = await fetch(safeWeiboApi.toString(), {
+                  headers: {
+                    "User-Agent": LINK_UA_MOBILE,
+                    Referer: "https://m.weibo.cn/",
+                    "X-Requested-With": "XMLHttpRequest",
+                    Accept: "application/json, text/plain, */*"
+                  },
+                  signal: ctrl.signal
+                });
+                const wJson = await wResp.json().catch(() => null);
+                const statusData = wJson?.data;
+                if (wJson?.ok === 1 && statusData) {
+                  const postText = stripHtmlTags(statusData.text || statusData.raw_text || "");
+                  const authorName = decodeHtmlEntities(String(statusData.user?.screen_name || "")).trim();
+                  const pageTitle = decodeHtmlEntities(String(statusData.page_info?.title || "")).trim();
+                  const authorAttribution = authorName ? `\u6765\u81EA ${authorName} \u7684\u5FAE\u535A` : "";
+                  if (!meta.title) {
+                    if (pageTitle) {
+                      meta.title = pageTitle.slice(0, 140);
+                    } else if (postText) {
+                      meta.title = postText.slice(0, 80);
+                    } else if (authorName) {
+                      meta.title = `${authorName}\u7684\u5FAE\u535A`;
+                    }
+                  }
+                  if (!meta.description) {
+                    if (pageTitle && postText) {
+                      meta.description = postText.slice(0, 220);
+                    } else if (postText && authorAttribution) {
+                      meta.description = postText.length > 80 ? `${authorAttribution}\uFF1A${postText.slice(80)}`.slice(0, 220) : authorAttribution;
+                    }
+                  }
+                  if (!meta.cover) {
+                    const candidateCover = statusData.page_info?.page_pic?.url || statusData.pics?.[0]?.large?.url || statusData.pics?.[0]?.url || statusData.retweeted_status?.pics?.[0]?.url || statusData.user?.avatar_hd || "";
+                    if (candidateCover) {
+                      meta.cover = resolveSafeImageUrl(String(candidateCover), currentUrl);
+                    }
+                  }
+                  meta.appName = "\u5FAE\u535A";
+                }
+              } finally {
+                clearTimeout(t);
+              }
+            }
+          } catch {
+          }
+        }
+      }
+      if (currentUrl.hostname.toLowerCase().includes("bilibili.com") && (!meta.title || !meta.cover)) {
+        const bvMatch = currentUrl.pathname.match(/\/(BV[0-9A-Za-z]{10})/i);
+        const avMatch = currentUrl.pathname.match(/\/av(\d+)/i);
+        if (bvMatch || avMatch) {
+          try {
+            const biliQuery = bvMatch ? `bvid=${encodeURIComponent(bvMatch[1])}` : `aid=${encodeURIComponent(avMatch[1])}`;
+            const biliApi = `https://api.bilibili.com/x/web-interface/view?${biliQuery}`;
+            const safeApi = await validateSafePublicUrlWithDns(biliApi);
+            if (safeApi) {
+              const ctrl = new AbortController();
+              const t = setTimeout(() => ctrl.abort(), 4500);
+              try {
+                const bResp = await fetch(safeApi.toString(), {
+                  headers: { "User-Agent": LINK_UA_DESKTOP, Referer: "https://www.bilibili.com" },
+                  signal: ctrl.signal
+                });
+                const bJson = await bResp.json().catch(() => null);
+                if (bJson?.code === 0 && bJson?.data) {
+                  if (!meta.title && bJson.data.title) {
+                    meta.title = String(bJson.data.title).trim().slice(0, 140);
+                  }
+                  if (!meta.description && bJson.data.desc) {
+                    meta.description = String(bJson.data.desc).trim().slice(0, 220);
+                  }
+                  if (!meta.cover && bJson.data.pic) {
+                    meta.cover = resolveSafeImageUrl(String(bJson.data.pic), currentUrl);
+                  }
+                  meta.appName = "\u54D4\u54E9\u54D4\u54E9";
+                }
+              } finally {
+                clearTimeout(t);
+              }
+            }
+          } catch {
+          }
+        }
+      }
+      const { hintTitle, hintDescription } = extractShareCopyHints(rawInput);
+      const resolvedTitle = meta.title || hintTitle || `${fallbackAppName}\u5206\u4EAB\u94FE\u63A5`;
+      const resolvedDescription = meta.description || (hintDescription && hintDescription !== resolvedTitle ? hintDescription : "");
+      return res.json({
+        ok: true,
+        url: currentUrl.toString(),
+        title: resolvedTitle.slice(0, 140),
+        description: resolvedDescription.slice(0, 220),
+        cover: meta.cover,
+        appName: meta.appName || fallbackAppName,
+        appIcon: meta.appIcon,
+        domain,
+        partial: !meta.title && !hintTitle
+      });
+    } catch (err) {
+      return res.status(200).json({
+        ok: false,
+        error: err?.name === "AbortError" ? "\u8BFB\u53D6\u94FE\u63A5\u8D85\u65F6\uFF0C\u8BF7\u68C0\u67E5\u94FE\u63A5\u662F\u5426\u53EF\u8BBF\u95EE" : "\u8BFB\u53D6\u94FE\u63A5\u4FE1\u606F\u5931\u8D25"
       });
     }
   });
