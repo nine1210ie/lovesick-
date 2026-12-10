@@ -23,6 +23,8 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 
 // server.ts
 var import_express = __toESM(require("express"), 1);
+var import_fs = __toESM(require("fs"), 1);
+var import_os = __toESM(require("os"), 1);
 var import_http = __toESM(require("http"), 1);
 var import_path = __toESM(require("path"), 1);
 var import_promises = __toESM(require("dns/promises"), 1);
@@ -195,104 +197,141 @@ ${explanation}
       return res.status(500).json({ ok: false, message: "\u8BFB\u53D6\u624B\u673A\u5929\u6C14\u5931\u8D25" });
     }
   });
+  const serverBootTime = Date.now();
+  const resolveAppBuildVersion = () => {
+    try {
+      const distIndexPath = import_path.default.join(process.cwd(), "dist", "index.html");
+      if (import_fs.default.existsSync(distIndexPath)) {
+        const stat = import_fs.default.statSync(distIndexPath);
+        return `build-${Math.floor(stat.mtimeMs)}-${stat.size}`;
+      }
+    } catch {
+    }
+    return `dev-${serverBootTime}`;
+  };
+  app.get("/api/app-version", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+    return res.json({
+      ok: true,
+      version: resolveAppBuildVersion(),
+      timestamp: Date.now()
+    });
+  });
   const customPwaStore = /* @__PURE__ */ new Map();
-  const MAX_CUSTOM_PWA_ENTRIES = 60;
+  const MAX_CUSTOM_PWA_ENTRIES = 80;
+  const PWA_DISK_CACHE_DIR = import_path.default.join(import_os.default.tmpdir(), "lovesick_pwa_cache_v1");
   const sanitizePwaClientId = (raw) => {
     const cleaned = String(raw || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
     return cleaned || "default";
   };
-  app.post("/api/pwa/custom-config", (req, res) => {
+  const decodePwaDataUrl = (raw) => {
+    if (typeof raw !== "string" || !raw.startsWith("data:image/")) return null;
+    const match = raw.match(/^data:(image\/(?:png|jpeg|jpg));base64,([A-Za-z0-9+/=\s]+)$/i);
+    if (!match) return null;
+    const mime = match[1].toLowerCase() === "image/jpg" ? "image/jpeg" : match[1].toLowerCase();
+    const buf = Buffer.from(match[2].replace(/\s+/g, ""), "base64");
+    if (buf.length === 0 || buf.length > 2 * 1024 * 1024) return null;
+    return { buf, mime };
+  };
+  const persistCustomPwaToDisk = (safeId, entry) => {
     try {
-      const { clientId, iconDataUrl, staticPreset, appName } = req.body || {};
-      const safeId = sanitizePwaClientId(clientId);
-      const safeName = String(appName || "Lovesick").trim().slice(0, 32) || "Lovesick";
-      const version = Date.now();
-      let entry = {
-        iconMime: "image/png",
-        appName: safeName,
-        version
+      import_fs.default.mkdirSync(PWA_DISK_CACHE_DIR, { recursive: true });
+      const payload = {
+        icon180Base64: entry.icon180Buffer ? entry.icon180Buffer.toString("base64") : void 0,
+        icon192Base64: entry.icon192Buffer ? entry.icon192Buffer.toString("base64") : void 0,
+        icon512Base64: entry.icon512Buffer ? entry.icon512Buffer.toString("base64") : void 0,
+        iconMime: entry.iconMime,
+        staticPreset: entry.staticPreset,
+        staticIcon180: entry.staticIcon180,
+        staticIcon192: entry.staticIcon192,
+        staticIcon512: entry.staticIcon512,
+        appName: entry.appName,
+        version: entry.version
       };
-      if (typeof iconDataUrl === "string" && iconDataUrl.startsWith("data:image/")) {
-        const match = iconDataUrl.match(/^data:(image\/(?:png|jpeg|jpg));base64,([A-Za-z0-9+/=\s]+)$/i);
-        if (match) {
-          const mime = match[1].toLowerCase() === "image/jpg" ? "image/jpeg" : match[1].toLowerCase();
-          const buf = Buffer.from(match[2].replace(/\s+/g, ""), "base64");
-          if (buf.length > 0 && buf.length <= 2 * 1024 * 1024) {
-            entry.iconBuffer = buf;
-            entry.iconMime = mime;
-          }
-        }
-      } else if (staticPreset === "preset2") {
-        entry.staticIcon180 = "/pwa-icon-2-180.png";
-        entry.staticIcon192 = "/pwa-icon-2-192.png";
-        entry.staticIcon512 = "/pwa-icon-2.png";
-      } else {
-        entry.staticIcon180 = "/apple-touch-icon.png";
-        entry.staticIcon192 = "/pwa-192x192.png";
-        entry.staticIcon512 = "/pwa-512x512.png";
-      }
-      if (customPwaStore.has(safeId)) {
-        customPwaStore.delete(safeId);
-      } else if (customPwaStore.size >= MAX_CUSTOM_PWA_ENTRIES) {
-        const oldestKey = customPwaStore.keys().next().value;
-        if (oldestKey) customPwaStore.delete(oldestKey);
-      }
-      customPwaStore.set(safeId, entry);
-      const iconUrl = entry.iconBuffer ? `/api/pwa/icon/${safeId}.png?v=${version}` : entry.staticIcon180 || "/apple-touch-icon.png";
-      const manifestUrl = `/api/pwa/manifest/${safeId}.webmanifest?v=${version}`;
-      return res.json({ ok: true, iconUrl, manifestUrl, version });
+      import_fs.default.writeFileSync(import_path.default.join(PWA_DISK_CACHE_DIR, `${safeId}.json`), JSON.stringify(payload), "utf-8");
     } catch {
-      return res.status(400).json({ ok: false });
     }
-  });
-  app.get("/api/pwa/icon/:clientId.png", (req, res) => {
-    const safeId = sanitizePwaClientId(req.params.clientId);
-    const entry = customPwaStore.get(safeId);
-    if (entry?.iconBuffer) {
-      res.setHeader("Content-Type", entry.iconMime || "image/png");
-      res.setHeader("Cache-Control", "public, max-age=300");
-      return res.send(entry.iconBuffer);
+  };
+  const getCustomPwaEntry = (safeId) => {
+    const mem = customPwaStore.get(safeId);
+    if (mem) return mem;
+    try {
+      const filePath = import_path.default.join(PWA_DISK_CACHE_DIR, `${safeId}.json`);
+      if (!import_fs.default.existsSync(filePath)) return void 0;
+      const parsed = JSON.parse(import_fs.default.readFileSync(filePath, "utf-8"));
+      if (!parsed || typeof parsed !== "object") return void 0;
+      const entry = {
+        icon180Buffer: typeof parsed.icon180Base64 === "string" ? Buffer.from(parsed.icon180Base64, "base64") : void 0,
+        icon192Buffer: typeof parsed.icon192Base64 === "string" ? Buffer.from(parsed.icon192Base64, "base64") : void 0,
+        icon512Buffer: typeof parsed.icon512Base64 === "string" ? Buffer.from(parsed.icon512Base64, "base64") : void 0,
+        iconMime: typeof parsed.iconMime === "string" ? parsed.iconMime : "image/png",
+        staticPreset: parsed.staticPreset === "preset2" ? "preset2" : parsed.staticPreset === "preset1" ? "preset1" : void 0,
+        staticIcon180: typeof parsed.staticIcon180 === "string" ? parsed.staticIcon180 : void 0,
+        staticIcon192: typeof parsed.staticIcon192 === "string" ? parsed.staticIcon192 : void 0,
+        staticIcon512: typeof parsed.staticIcon512 === "string" ? parsed.staticIcon512 : void 0,
+        appName: typeof parsed.appName === "string" && parsed.appName.trim() ? parsed.appName.trim() : "Lovesick",
+        version: typeof parsed.version === "number" ? parsed.version : Date.now()
+      };
+      customPwaStore.set(safeId, entry);
+      return entry;
+    } catch {
+      return void 0;
     }
-    const fallbackPath = import_path.default.join(process.cwd(), "public", "apple-touch-icon.png");
-    return res.sendFile(fallbackPath, (err) => {
+  };
+  const extractPwaClientIdFromCookie = (req) => {
+    const cookieHeader = req.headers.cookie;
+    if (!cookieHeader) return null;
+    const parts = cookieHeader.split(";");
+    for (const part of parts) {
+      const [k, ...rest] = part.trim().split("=");
+      if (k === "lovesick_pwa_cid") {
+        const raw = decodeURIComponent(rest.join("=") || "");
+        const safe = raw.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
+        if (safe.length >= 6) return safe;
+      }
+    }
+    return null;
+  };
+  const sendStaticPublicFile = (res, filename) => {
+    const publicPath = import_path.default.join(process.cwd(), "public", filename);
+    return res.sendFile(publicPath, (err) => {
       if (err && !res.headersSent) {
-        const distFallback = import_path.default.join(process.cwd(), "dist", "apple-touch-icon.png");
-        res.sendFile(distFallback, () => {
+        const distPath = import_path.default.join(process.cwd(), "dist", filename);
+        res.sendFile(distPath, () => {
           if (!res.headersSent) res.status(404).end();
         });
       }
     });
-  });
-  app.get("/api/pwa/manifest/:clientId.webmanifest", (req, res) => {
-    const safeId = sanitizePwaClientId(req.params.clientId);
-    const entry = customPwaStore.get(safeId);
+  };
+  const buildManifestForClient = (safeId, entry) => {
     const appName = entry?.appName || "Lovesick";
     const shortName = appName.slice(0, 12);
     const v = entry?.version || 1;
-    const icons = entry?.iconBuffer ? [
+    const hasCustomIcon = Boolean(entry?.icon512Buffer || entry?.icon192Buffer || entry?.icon180Buffer);
+    const icons = hasCustomIcon ? [
       {
-        src: `/api/pwa/icon/${safeId}.png?v=${v}`,
+        src: `/api/pwa/icon/${safeId}-192.png?v=${v}`,
         sizes: "192x192",
-        type: entry.iconMime || "image/png",
+        type: entry?.iconMime || "image/png",
         purpose: "any"
       },
       {
-        src: `/api/pwa/icon/${safeId}.png?v=${v}`,
+        src: `/api/pwa/icon/${safeId}-512.png?v=${v}`,
         sizes: "512x512",
-        type: entry.iconMime || "image/png",
+        type: entry?.iconMime || "image/png",
         purpose: "any"
       }
-    ] : entry?.staticIcon512 === "/pwa-icon-2.png" ? [
-      { src: "/pwa-icon-2-192.png", sizes: "192x192", type: "image/png", purpose: "any" },
-      { src: "/pwa-icon-2.png", sizes: "512x512", type: "image/png", purpose: "any" }
+    ] : entry?.staticPreset === "preset2" || entry?.staticIcon512 === "/pwa-icon-2.png" ? [
+      { src: `/pwa-icon-2-192.png?v=${v}`, sizes: "192x192", type: "image/png", purpose: "any" },
+      { src: `/pwa-icon-2.png?v=${v}`, sizes: "512x512", type: "image/png", purpose: "any" }
     ] : [
       { src: "/pwa-192x192.png", sizes: "192x192", type: "image/png", purpose: "any" },
       { src: "/pwa-512x512.png", sizes: "512x512", type: "image/png", purpose: "any" },
       { src: "/pwa-maskable-512x512.png", sizes: "512x512", type: "image/png", purpose: "maskable" }
     ];
-    res.setHeader("Content-Type", "application/manifest+json; charset=utf-8");
-    res.setHeader("Cache-Control", "no-cache");
-    return res.json({
+    return {
       id: "/",
       name: appName,
       short_name: shortName,
@@ -304,7 +343,154 @@ ${explanation}
       start_url: "/",
       scope: "/",
       icons
-    });
+    };
+  };
+  app.post("/api/pwa/custom-config", (req, res) => {
+    try {
+      const {
+        clientId,
+        iconDataUrl,
+        icon180DataUrl,
+        icon192DataUrl,
+        icon512DataUrl,
+        staticPreset,
+        appName
+      } = req.body || {};
+      const safeId = sanitizePwaClientId(clientId);
+      const safeName = String(appName || "Lovesick").trim().slice(0, 32) || "Lovesick";
+      const version = Date.now();
+      const entry = {
+        iconMime: "image/png",
+        appName: safeName,
+        version
+      };
+      const decoded512 = decodePwaDataUrl(icon512DataUrl || iconDataUrl);
+      const decoded192 = decodePwaDataUrl(icon192DataUrl);
+      const decoded180 = decodePwaDataUrl(icon180DataUrl);
+      if (decoded512 || decoded192 || decoded180) {
+        const fallback = decoded512 || decoded192 || decoded180;
+        entry.icon512Buffer = (decoded512 || fallback).buf;
+        entry.icon192Buffer = (decoded192 || fallback).buf;
+        entry.icon180Buffer = (decoded180 || decoded192 || fallback).buf;
+        entry.iconMime = fallback.mime;
+      } else if (staticPreset === "preset2") {
+        entry.staticPreset = "preset2";
+        entry.staticIcon180 = "/pwa-icon-2-180.png";
+        entry.staticIcon192 = "/pwa-icon-2-192.png";
+        entry.staticIcon512 = "/pwa-icon-2.png";
+      } else {
+        entry.staticPreset = "preset1";
+        entry.staticIcon180 = "/apple-touch-icon.png";
+        entry.staticIcon192 = "/pwa-192x192.png";
+        entry.staticIcon512 = "/pwa-512x512.png";
+      }
+      if (customPwaStore.has(safeId)) {
+        customPwaStore.delete(safeId);
+      } else if (customPwaStore.size >= MAX_CUSTOM_PWA_ENTRIES) {
+        const oldestKey = customPwaStore.keys().next().value;
+        if (oldestKey) customPwaStore.delete(oldestKey);
+      }
+      customPwaStore.set(safeId, entry);
+      persistCustomPwaToDisk(safeId, entry);
+      const hasCustom = Boolean(entry.icon512Buffer || entry.icon192Buffer || entry.icon180Buffer);
+      const icon180Url = hasCustom ? `/api/pwa/icon/${safeId}-180.png?v=${version}` : `${entry.staticIcon180 || "/apple-touch-icon.png"}?v=${version}`;
+      const icon192Url = hasCustom ? `/api/pwa/icon/${safeId}-192.png?v=${version}` : `${entry.staticIcon192 || "/pwa-192x192.png"}?v=${version}`;
+      const icon512Url = hasCustom ? `/api/pwa/icon/${safeId}-512.png?v=${version}` : `${entry.staticIcon512 || "/pwa-512x512.png"}?v=${version}`;
+      const manifestUrl = `/api/pwa/manifest/${safeId}.webmanifest?v=${version}`;
+      res.setHeader(
+        "Set-Cookie",
+        `lovesick_pwa_cid=${encodeURIComponent(safeId)}; Path=/; Max-Age=31536000; SameSite=Lax`
+      );
+      res.setHeader("Cache-Control", "no-store");
+      return res.json({
+        ok: true,
+        iconUrl: icon180Url,
+        icon180Url,
+        icon192Url,
+        icon512Url,
+        manifestUrl,
+        version
+      });
+    } catch {
+      return res.status(400).json({ ok: false });
+    }
+  });
+  const serveClientPwaIcon = (safeId, size, res) => {
+    const entry = getCustomPwaEntry(safeId);
+    const chosenBuf = size === "180" ? entry?.icon180Buffer || entry?.icon192Buffer || entry?.icon512Buffer : size === "192" ? entry?.icon192Buffer || entry?.icon512Buffer || entry?.icon180Buffer : entry?.icon512Buffer || entry?.icon192Buffer || entry?.icon180Buffer;
+    if (chosenBuf) {
+      res.setHeader("Content-Type", entry?.iconMime || "image/png");
+      res.setHeader("Cache-Control", "no-cache, must-revalidate");
+      return res.send(chosenBuf);
+    }
+    if (entry?.staticPreset === "preset2") {
+      const presetFile = size === "180" ? "pwa-icon-2-180.png" : size === "192" ? "pwa-icon-2-192.png" : "pwa-icon-2.png";
+      res.setHeader("Cache-Control", "no-cache, must-revalidate");
+      return sendStaticPublicFile(res, presetFile);
+    }
+    const fallbackFile = size === "180" ? "apple-touch-icon.png" : size === "192" ? "pwa-192x192.png" : "pwa-512x512.png";
+    return sendStaticPublicFile(res, fallbackFile);
+  };
+  app.get("/api/pwa/icon/:clientId-180.png", (req, res) => {
+    return serveClientPwaIcon(sanitizePwaClientId(req.params.clientId), "180", res);
+  });
+  app.get("/api/pwa/icon/:clientId-192.png", (req, res) => {
+    return serveClientPwaIcon(sanitizePwaClientId(req.params.clientId), "192", res);
+  });
+  app.get("/api/pwa/icon/:clientId-512.png", (req, res) => {
+    return serveClientPwaIcon(sanitizePwaClientId(req.params.clientId), "512", res);
+  });
+  app.get("/api/pwa/icon/:clientId.png", (req, res) => {
+    return serveClientPwaIcon(sanitizePwaClientId(req.params.clientId), "512", res);
+  });
+  app.get("/api/pwa/manifest/:clientId.webmanifest", (req, res) => {
+    const safeId = sanitizePwaClientId(req.params.clientId);
+    const entry = getCustomPwaEntry(safeId);
+    res.setHeader("Content-Type", "application/manifest+json; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    return res.json(buildManifestForClient(safeId, entry));
+  });
+  app.get("/manifest.webmanifest", (req, res, next) => {
+    const cid = extractPwaClientIdFromCookie(req);
+    if (!cid) return next();
+    const entry = getCustomPwaEntry(cid);
+    if (!entry) return next();
+    const isPureDefault = !entry.icon512Buffer && !entry.icon192Buffer && !entry.icon180Buffer && entry.staticPreset !== "preset2" && entry.appName === "Lovesick";
+    if (isPureDefault) return next();
+    res.setHeader("Content-Type", "application/manifest+json; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("Vary", "Cookie");
+    return res.json(buildManifestForClient(cid, entry));
+  });
+  app.get(["/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"], (req, res, next) => {
+    const cid = extractPwaClientIdFromCookie(req);
+    if (!cid) return next();
+    const entry = getCustomPwaEntry(cid);
+    if (!entry || !entry.icon180Buffer && !entry.icon192Buffer && !entry.icon512Buffer && entry.staticPreset !== "preset2") {
+      return next();
+    }
+    res.setHeader("Vary", "Cookie");
+    return serveClientPwaIcon(cid, "180", res);
+  });
+  app.get("/pwa-192x192.png", (req, res, next) => {
+    const cid = extractPwaClientIdFromCookie(req);
+    if (!cid) return next();
+    const entry = getCustomPwaEntry(cid);
+    if (!entry || !entry.icon192Buffer && !entry.icon512Buffer && !entry.icon180Buffer && entry.staticPreset !== "preset2") {
+      return next();
+    }
+    res.setHeader("Vary", "Cookie");
+    return serveClientPwaIcon(cid, "192", res);
+  });
+  app.get("/pwa-512x512.png", (req, res, next) => {
+    const cid = extractPwaClientIdFromCookie(req);
+    if (!cid) return next();
+    const entry = getCustomPwaEntry(cid);
+    if (!entry || !entry.icon512Buffer && !entry.icon192Buffer && !entry.icon180Buffer && entry.staticPreset !== "preset2") {
+      return next();
+    }
+    res.setHeader("Vary", "Cookie");
+    return serveClientPwaIcon(cid, "512", res);
   });
   app.post("/api/models", async (req, res) => {
     try {
@@ -1169,9 +1355,21 @@ ${c}`;
         }
         return m != null ? String(m).trim() : "";
       }).filter(Boolean) : [],
-      browserHistory: Array.isArray(browserHistory) ? browserHistory.map(
-        (q) => typeof q === "string" ? q.trim() : q && typeof q === "object" ? String(q.query ?? q.title ?? q.keyword ?? q.text ?? q.content ?? "").trim() : q != null ? String(q).trim() : ""
-      ).filter(Boolean) : [],
+      browserHistory: Array.isArray(browserHistory) ? browserHistory.map((q) => {
+        if (typeof q === "string") {
+          const text2 = q.trim();
+          return text2 ? { query: text2, kind: "search" } : null;
+        }
+        if (q && typeof q === "object") {
+          const text2 = String(q.query ?? q.title ?? q.keyword ?? q.text ?? q.content ?? "").trim();
+          if (!text2) return null;
+          const rawKind = String(q.kind ?? q.type ?? "").toLowerCase();
+          const isPost = rawKind === "post" || rawKind === "char_post" || rawKind.includes("\u53D1") || q.isSelfPost === true;
+          const siteName = typeof q.siteName === "string" && q.siteName.trim() ? q.siteName.trim() : void 0;
+          return { query: text2, kind: isPost ? "post" : "search", ...siteName ? { siteName } : {} };
+        }
+        return null;
+      }).filter(Boolean) : [],
       phoneCallLogs: Array.isArray(phoneCallLogs) ? phoneCallLogs : [],
       shoppingItems: Array.isArray(shoppingItems) ? shoppingItems : [],
       walletRecords: Array.isArray(walletRecords) ? walletRecords : [],
@@ -1217,7 +1415,7 @@ ${c}`;
         jsonRequirements.push(`2. "albumPhotos": 6-9 \u4E2A\u7167\u7247/\u89C6\u9891\u5BF9\u8C61\uFF08\u81F3\u5C11\u5305\u542B3\u6761"\u7167\u7247"\u548C3\u6761"\u89C6\u9891"\uFF09[{"title": "...", "tag": "\u7167\u7247"|"\u89C6\u9891", "takenDate": "${todayCn}", "takenTime": "${todayCn} 19:35", "location": "\u5177\u4F53\u62CD\u6444\u5730\u70B9", "viewCount": 12, "duration": "0:18(\u4EC5\u89C6\u9891\u586B\u5199)", "desc": "\u5173\u4E8E\u8BE5\u7167\u7247/\u89C6\u9891\u7684\u63CF\u8FF0\u3002\u957F\u5EA6\u5FC5\u987B\u968F\u673A\uFF1A\u53EF\u957F\u53EF\u77ED\uFF0C\u957F\u7684\u9700\u8981\u975E\u5E38\u957F\u7684\u4E00\u5927\u6BB5\u8BE6\u7EC6\u53D9\u8FF0\uFF0C\u77ED\u7684\u5219\u662F\u4E2D\u7B49\u957F\u5EA6\u7684\u8BB0\u5F55"}]\uFF08\u65E5\u671F\u683C\u5F0F\u4E25\u683C\u4E3A xxxx\u5E74x\u6708x\u65E5\uFF1B\u3010\u4E0D\u9700\u8981\u4E00\u5929\u53EA\u653E\u4E00\u4E2A\u3011\uFF0C\u540C\u4E00\u5929\u53EF\u4EE5\u5305\u542B\u591A\u5F20\u7167\u7247\u6216\u591A\u4E2A\u89C6\u9891\uFF0C\u6BD4\u5982\u4ECA\u5929\u300C${todayCn}\u300D\u6216\u8FD1\u671F\u67D0\u4E00\u5929\u53EF\u4EE5\u8FDE\u7EED\u6709 2~5 \u6761\u8BB0\u5F55\uFF0C\u4E0E\u7528\u6237\u76F8\u5173\u7684\u7167\u7247\u7FFB\u770B\u6B21\u6570\u53EF\u9002\u5F53\u504F\u9AD8\uFF09`);
       }
       if (isAppSelected("notes")) jsonRequirements.push(`3. "memos": 3-9 \u4E2A\u8BE6\u7EC6\u5907\u5FD8\u5F55\u5B57\u7B26\u4E32 (\u6BCF\u4E2A\u5907\u5FD8\u5F55\u5305\u542B\u591A\u53E5\u601D\u8003\u3001\u65E5\u5E38\u8BA1\u5212\u6216\u6E05\u5355)`);
-      if (isAppSelected("safari")) jsonRequirements.push(`4. "browserHistory": 6-10 \u4E2A\u65E5\u5E38\u641C\u7D22/\u6D4F\u89C8\u5386\u53F2\u5B57\u7B26\u4E32`);
+      if (isAppSelected("safari")) jsonRequirements.push(`4. "browserHistory": 6-10 \u6761\u6D4F\u89C8\u5668\u5386\u53F2\u8BB0\u5F55 [{"query": "\u641C\u7D22\u8BCD\u6216\u5E16\u5B50\u6807\u9898", "kind": "search"|"post", "siteName": "\u5E73\u53F0\u540D"}]\uFF08\u4E00\u90E8\u5206\u4E3A\u641C\u7D22\u7684\u5E16\u5B50 kind="search"\uFF0C\u81F3\u5C112-4\u6761\u4E3A\u89D2\u8272\u81EA\u5DF1\u53D1\u5E03\u7684\u5E16\u5B50 kind="post"\uFF09`);
       if (isAppSelected("phone")) jsonRequirements.push(`5. "phoneCallLogs": 4-7 \u6761\u65E5\u5E38\u901A\u8BDD\u8BB0\u5F55 [{"type": "incoming"|"outgoing"|"missed", "name": "\u5907\u6CE8\u6216\u8054\u7CFB\u4EBA\u59D3\u540D(\u53EF\u4F7F\u7528\u7ED9\u7528\u6237\u7684\u4E13\u5C5E\u5907\u6CE8 userRemark)", "time": "\u4ECA\u5929 01:15", "duration": "14\u520622\u79D2", "desc": "\u65E5\u5E38\u901A\u8BDD\u5185\u5BB9\u7B80\u8FF0"}]`);
       if (isAppSelected("shopping")) jsonRequirements.push(`6. "shoppingItems": 4-8 \u6761\u8D2D\u7269\u8BA2\u5355 [{"name": "...", "price": "\uFFE5...", "date": "...", "status": "\u5DF2\u7B7E\u6536"|"\u8FD0\u8F93\u4E2D"|"\u5F85\u51FA\u884C", "desc": "..."}]`);
       if (isAppSelected("wallet")) {
@@ -1432,7 +1630,7 @@ ${lastErrMsg}
   });
   app.post("/api/phone-check-webpage", async (req, res) => {
     try {
-      const { query, worldBookPrompt, apiKey, apiBaseUrl, selectedModel } = req.body || {};
+      const { query, kind, siteName: preferredSiteName, contactName, persona, worldBookPrompt, apiKey, apiBaseUrl, selectedModel } = req.body || {};
       const keyToUse = apiKey && typeof apiKey === "string" && apiKey.trim() ? apiKey.trim() : process.env.GEMINI_API_KEY || "";
       if (!keyToUse) {
         return res.status(400).json({
@@ -1442,14 +1640,35 @@ ${lastErrMsg}
       }
       const rawModel = normalizeGeminiModel(selectedModel);
       const resolvedWbPrompt = worldBookPrompt || getServerWorldBookPrompt(String(query || ""));
-      const systemPrompt = `\u4F60\u662F\u4E00\u4E2A\u7F51\u9875\u8BE6\u60C5\u751F\u6210AI\u3002
-\u7528\u6237\u5728\u624B\u673A\u6D4F\u89C8\u5668\u4E2D\u641C\u7D22\u4E86\u5386\u53F2\u8BB0\u5F55\u9879\uFF1A\u3010${query}\u3011\u3002
+      const isCharPost = kind === "post";
+      const systemPrompt = isCharPost ? `\u4F60\u662F\u4E00\u4E2A\u62DF\u771F\u793E\u533A\u5E16\u5B50\u8BE6\u60C5\u751F\u6210AI\u3002
+\u8FD9\u662F\u89D2\u8272\u3010${contactName || "\u89D2\u8272"}\u3011\u81EA\u5DF1\u5728\u624B\u673A\u6D4F\u89C8\u5668/\u8BBA\u575B\u91CC\u53D1\u5E03\u7684\u5E16\u5B50\uFF1A\u3010${query}\u3011${preferredSiteName ? `\uFF08\u5E73\u53F0\uFF1A${preferredSiteName}\uFF09` : ""}\u3002
+${persona ? `\u89D2\u8272\u4EBA\u8BBE\uFF1A${persona}
+` : ""}${resolvedWbPrompt ? `${resolvedWbPrompt}
+` : ""}\u8BF7\u4F60\u4EE5\u8BE5\u89D2\u8272\u672C\u4EBA\u7684\u7B2C\u4E00\u4EBA\u79F0\u53E3\u543B\uFF0C\u751F\u6210\u4E00\u7BC7\u771F\u5B9E\u81EA\u7136\u7684\u201CTA\u81EA\u5DF1\u53D1\u5E03\u7684\u5E16\u5B50\u201D\u8BE6\u60C5\u5185\u5BB9\uFF0C\u5305\u542B\u5E73\u53F0\u540D\u3001\u4F5C\u8005\u7F51\u540D\u3001\u6807\u9898\u3001\u5E16\u5B50\u6B63\u6587\u4E0E\u7F51\u53CB\u56DE\u590D\u8BC4\u8BBA\u533A\u3002
+\u4E0D\u8981\u5305\u542Bmarkdown\u6807\u8BB0\uFF0C\u76F4\u63A5\u8FD4\u56DE\u7EAFJSON\u3002
+\u7ED3\u6784\u5982\u4E0B\uFF1A
+{
+  "postType": "char_post",
+  "siteName": "${preferredSiteName || "\u5C0F\u7EA2\u4E66/\u8C46\u74E3\u5C0F\u7EC4/\u77E5\u4E4E/\u8D34\u5427"}",
+  "author": "\u89D2\u8272\u5728\u8BE5\u5E73\u53F0\u7684\u7F51\u540D\u6216\u533F\u540D\u6635\u79F0",
+  "question": "\u5E16\u5B50\u6807\u9898",
+  "answer": "\u89D2\u8272\u4EE5\u7B2C\u4E00\u4EBA\u79F0\u53D1\u5E03\u7684\u5E16\u5B50\u6B63\u6587\u5185\u5BB9...",
+  "comments": [
+    { "user": "\u70ED\u5FC3\u7F51\u53CBA", "content": "\u8BC4\u8BBA\u5185\u5BB9..." },
+    { "user": "\u697C\u4E3B(\u672C\u4EBA)", "content": "\u89D2\u8272\u56DE\u590D\u5185\u5BB9..." }
+  ]
+}
+` : `\u4F60\u662F\u4E00\u4E2A\u7F51\u9875\u8BE6\u60C5\u751F\u6210AI\u3002
+\u7528\u6237\u5728\u624B\u673A\u6D4F\u89C8\u5668\u4E2D\u641C\u7D22/\u6D4F\u89C8\u4E86\u5386\u53F2\u8BB0\u5F55\u9879\uFF1A\u3010${query}\u3011${preferredSiteName ? `\uFF08\u5E73\u53F0\uFF1A${preferredSiteName}\uFF09` : ""}\u3002
 ${resolvedWbPrompt ? `${resolvedWbPrompt}
 ` : ""}\u8BF7\u4F60\u751F\u6210\u4E00\u4E2A\u903C\u771F\u7684\u7F51\u9875\u8BE6\u60C5\u5185\u5BB9\uFF0C\u5206\u4E3A\u201C\u95EE\u9898\u201D\u3001\u201C\u89E3\u7B54\u201D\u3001\u201C\u8BC4\u8BBA\u533A\u201D\u3002
 \u4E0D\u8981\u5305\u542Bmarkdown\u6807\u8BB0\uFF0C\u76F4\u63A5\u8FD4\u56DE\u7EAFJSON\u3002
 \u7ED3\u6784\u5982\u4E0B\uFF1A
 {
-  "siteName": "\u77E5\u4E4E/\u767E\u5EA6\u77E5\u9053/\u67D0\u4E2A\u8BBA\u575B\u540D\u5B57",
+  "postType": "search_post",
+  "siteName": "${preferredSiteName || "\u77E5\u4E4E/\u767E\u5EA6\u77E5\u9053/\u67D0\u4E2A\u8BBA\u575B\u540D\u5B57"}",
+  "author": "\u539F\u5E16\u4F5C\u8005\u6216\u7B54\u4E3B\u6635\u79F0",
   "question": "\u7528\u6237\u641C\u7D22\u7684\u5177\u4F53\u95EE\u9898\u6216\u8005\u5E16\u5B50\u6807\u9898",
   "answer": "\u8BE6\u7EC6\u7684\u89E3\u7B54\u5185\u5BB9\u6216\u6B63\u6587...",
   "comments": [
@@ -3641,8 +3860,18 @@ ${customTitle ? `\u3010\u6307\u5B9A\u6807\u9898\u3011\uFF1A${customTitle}
     app.use(vite.middlewares);
   } else {
     const distPath = import_path.default.join(process.cwd(), "dist");
-    app.use(import_express.default.static(distPath));
+    app.use(
+      import_express.default.static(distPath, {
+        setHeaders: (res, filePath) => {
+          const base = import_path.default.basename(filePath);
+          if (base === "index.html" || base === "sw.js" || base === "registerSW.js" || base.endsWith(".webmanifest")) {
+            res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+          }
+        }
+      })
+    );
     app.get("*", (_req, res) => {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
       res.sendFile(import_path.default.join(distPath, "index.html"));
     });
   }
